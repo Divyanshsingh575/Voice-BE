@@ -1,0 +1,12 @@
+/venv
+\venv
+/venv*
+venv*
+/chroma_db
+chroma_db
+/uploads
+uploads
+.env
+env
+/.env
+\.env
