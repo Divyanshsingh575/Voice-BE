@@ -33,45 +33,6 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 DEFAULT_ELEVEN_VOICE_ID = os.getenv("DEFAULT_ELEVEN_VOICE_ID", "8sWH93U9U0KfEJZdaI8Z")
 
 
-_http_session: aiohttp.ClientSession | None = None
-
-
-@router.on_event("startup")
-async def _on_startup() -> None:
-    global _http_session
-    if _http_session is None or _http_session.closed:
-        timeout_s = float(os.getenv("VOICE_HTTP_TIMEOUT_S", "20"))
-        _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s))
-
-
-@router.on_event("shutdown")
-async def _on_shutdown() -> None:
-    global _http_session
-    if _http_session is not None and not _http_session.closed:
-        await _http_session.close()
-        _http_session = None
-
-
-def _normalize_text(text: str) -> str:
-    return " ".join(text.strip().lower().split())
-
-
-def _is_greeting(user_text: str) -> bool:
-    t = _normalize_text(user_text)
-    if not t:
-        return False
-    greetings = {"hi", "hello", "hey", "heyy", "hii", "hola"}
-    if t in greetings:
-        return True
-    if "mean grid" in t:
-        return True
-    return False
-
-
-def _greeting_reply() -> str:
-    return "Hey, I’m Hiteshi bot — how can I help you today?"
-
-
 try:
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
     r_bytes = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
@@ -205,31 +166,6 @@ async def worker_task(
 
                     await websocket.send_json({"type": "text", "role": "user", "data": raw_text})
 
-                    # Super-fast path for greetings (avoid LLM latency)
-                    if _is_greeting(raw_text):
-                        response_text = _greeting_reply()
-
-                        r.lpush(history_key, json.dumps({"role": "user", "content": raw_text}))
-                        r.lpush(history_key, json.dumps({"role": "assistant", "content": response_text}))
-                        r.ltrim(history_key, 0, 10)
-
-                        await websocket.send_json({"type": "text", "role": "assistant", "data": response_text})
-
-                        audio_bytes, mime = await assistant.generate_tts(
-                            response_text,
-                            voice_settings.get("engine", "kokoro"),
-                            voice_settings.get("voice", "af_heart"),
-                        )
-                        if audio_bytes and not interrupt_event.is_set():
-                            await websocket.send_json(
-                                {
-                                    "type": "audio",
-                                    "data": base64.b64encode(audio_bytes).decode(),
-                                    "mime": mime,
-                                }
-                            )
-                        continue
-
                     chat_history = r.lrange(history_key, 0, 5)
                     messages = [
                         {
@@ -241,14 +177,11 @@ async def worker_task(
                         messages.append(json.loads(msg))
                     messages.append({"role": "user", "content": raw_text})
 
-                    global _http_session
-                    if _http_session is None or _http_session.closed:
-                        timeout_s = float(os.getenv("VOICE_HTTP_TIMEOUT_S", "20"))
-                        _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s))
-                    payload = {"model": "phi3", "messages": messages, "stream": False}
-                    async with _http_session.post("http://localhost:11434/api/chat", json=payload) as resp:
-                        res_json = await resp.json()
-                        response_text = res_json["message"]["content"]
+                    async with aiohttp.ClientSession() as session:
+                        payload = {"model": "phi3", "messages": messages, "stream": False}
+                        async with session.post("http://localhost:11434/api/chat", json=payload) as resp:
+                            res_json = await resp.json()
+                            response_text = res_json["message"]["content"]
 
                     if interrupt_event.is_set():
                         continue

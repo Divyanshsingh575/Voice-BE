@@ -4,7 +4,8 @@ import os
 import time
 import psutil
 from typing import List
-import httpx
+
+import ollama
 import redis.asyncio as redis
 import chromadb
 from fastapi import FastAPI, APIRouter
@@ -12,115 +13,195 @@ from pydantic import BaseModel, Field
 from langchain_community.document_loaders import PyMuPDFLoader, TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-CHAT_MODEL = "phi3"
-EMBED_MODEL = "mxbai-embed-large" 
+
+CHAT_MODEL = "llama3"
+EMBED_MODEL = "mxbai-embed-large"
 PHYSICAL_CORES = psutil.cpu_count(logical=False) or 4
 
+
+def is_greeting(msg: str) -> bool:
+    msg = msg.lower().strip()
+    return msg in {
+        "hi", "hello", "hey",
+        "how are you", "how r you",
+        "thanks", "thank you",
+        "bye", "goodbye",
+        "ok", "okay"
+    }
+
+
+
+def enforce_single_sentence(text: str) -> str:
+    for sep in [".", "!", "?"]:
+        if sep in text:
+            return text.split(sep)[0].strip() + sep
+    return text.strip()
+
+
+class RAGManager:
+    def __init__(self, db_path="./chroma_db", collection_name="dubai_mall_knowledge"):
+        self.client = chromadb.PersistentClient(path=db_path)
+        self.collection = self.client.get_or_create_collection(name=collection_name)
+
+    async def embed(self, text: str, query: bool) -> List[float]:
+        prompt = f"Represent this sentence for searching relevant passages: {text}" if query else text
+        return ollama.embeddings(model=EMBED_MODEL, prompt=prompt)["embedding"]
+
+    async def query(self, question: str) -> str:
+        vec = await self.embed(question, query=True)
+        result = self.collection.query(query_embeddings=[vec], n_results=4)
+        docs = result.get("documents", [[]])[0]
+        return docs[0] if docs else ""
+
+    async def index_documents(self, folder: str) -> bool:
+        if not os.path.exists(folder):
+            return False
+
+        docs = []
+        for file in os.listdir(folder):
+            path = os.path.join(folder, file)
+            loader = PyMuPDFLoader(path) if file.endswith(".pdf") else TextLoader(path)
+            docs.extend(loader.load())
+
+        splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=40)
+        chunks = splitter.split_documents(docs)
+
+        for i, chunk in enumerate(chunks):
+            emb = await self.embed(chunk.page_content, query=False)
+            self.collection.upsert(
+                ids=[f"dubai_{i}_{int(time.time())}"],
+                embeddings=[emb],
+                documents=[chunk.page_content]
+            )
+        return True
+
+# ==================== LLM ENGINE ====================
+class LLMEngine:
+    def __init__(self):
+        self.chat_model = CHAT_MODEL
+        # Identity focused dynamic prompt
+        self.system_prompt = (
+            "You are Hiteshi, the ultimate Dubai Mall concierge. "
+            "Use the provided context and conversation history to answer. "
+            "Answer in two three line warm, helpful, and emotional sentence. "
+            "If info is missing, say you're checking with the mall team."
+            "only use the provided context and conversation history to answer."
+            "do not use the global knowlage to answer."
+        )
+
+    async def rewrite_query(self, question: str, history: List[dict]) -> str:
+        """Saves context by merging user question with last message if needed"""
+        if len(history) == 0:
+            return question
+
+        # Last message context nikalne ke liye ek fast call
+        last_msg = history[-1]['content']
+        rewrite_prompt = (
+            f"Based on the conversation history, rewrite this user question to be a complete search query.\n"
+            f"History: {last_msg}\n"
+            f"User: {question}\n"
+            f"Complete Query:"
+        )
+
+        res = ollama.generate(model=self.chat_model, prompt=rewrite_prompt, options={"num_predict": 20})
+        return res["response"].strip()
+
+    async def chat(self, question: str, context: str, history: List[dict]) -> str:
+        history_str = "\n".join([f"{m['role']}: {m['content']}" for m in history[-3:]])
+
+        # Dynamic Prompt with Permanent Global Knowledge Restriction
+        system_instruction = (
+            f"You are Hiteshi, the dedicated concierge of Dubai Mall. "
+            f"Your expertise is EXCLUSIVELY limited to Dubai Mall services, shopping, and experiences.\n\n"
+
+            f"CONVERSATION HISTORY:\n{history_str}\n\n"
+            f"MALL DIRECTORY DATA (Your Only Source):\n{context}\n\n"
+
+            f"GUEST QUESTION: {question}\n\n"
+            f"STRICT RULES:\n"
+            f"1. GROUNDING: Use ONLY the provided MALL DIRECTORY DATA to answer. Do not use any outside knowledge.\n"
+            f"2. RESTRICTION: If the question is not about Dubai Mall, or if the information is not in the DIRECTORY DATA, "
+            f"strictly respond: 'I am sorry, I do not have information about that. I am here to assist you with Dubai Mall specifically.'\n"
+            f"3. NO GLOBAL KNOWLEDGE: Do not answer questions about history, science, celebrities, or other topics unless they are directly inside the context.\n"
+            f"4. RESPONSE STYLE: Use 1 to 2 graceful sentences. Keep it warm but firm on the mall-only rule."
+        )
+
+        print(f"DEBUG - Context passed: {context}")
+
+        res = ollama.chat(
+            model=CHAT_MODEL,
+            messages=[{"role": "system", "content": system_instruction}],
+            options={
+                "num_predict": 150,
+                "temperature": 0.2, # Temperature kam rakha hai taaki model extra 'fatafat' ya global baatein na kare
+                "num_ctx": 4096
+            }
+        )
+
+        return res["message"]["content"].strip()
+
+# ==================== MEMORY ====================
+class MemoryManager:
+    def __init__(self):
+        self.redis = redis.from_url("redis://localhost:6379", decode_responses=True)
+
+    async def get_history(self, session_id: str, limit=2) -> List[dict]:
+        raw = await self.redis.lrange(f"mem:{session_id}", 0, limit - 1)
+        return [json.loads(x) for x in reversed(raw)]
+
+    async def add(self, session_id: str, role: str, content: str):
+        await self.redis.lpush(
+            f"mem:{session_id}",
+            json.dumps({"role": role, "content": content})
+        )
+        await self.redis.ltrim(f"mem:{session_id}", 0, 10)
+
+# ==================== API ====================
 app = FastAPI(title="Hiteshi Dubai Mall Bot")
 router = APIRouter(prefix="/api", tags=["chat"])
 
-http_client = httpx.AsyncClient(base_url=OLLAMA_BASE_URL, timeout=30.0)
-r = redis.from_url("redis://localhost:6379", decode_responses=True)
-db_client = chromadb.PersistentClient(path="./chroma_db")
-collection = db_client.get_or_create_collection(name="dubai_mall_knowledge")
+rag = RAGManager()
+llm = LLMEngine()
+memory = MemoryManager()
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
-    session_id: str = Field(default="guest_123")
+    session_id: str = "guest_123"
 
 class ChatResponse(BaseModel):
     status: str
     message: str
     latency_ms: int
 
-async def get_fast_embedding(text: str):
-    resp = await http_client.post("/api/embeddings", json={
-        "model": EMBED_MODEL,
-        "prompt": text,
-        "keep_alive": -1 
-    })
-    return resp.json().get("embedding")
-
-async def query_rag(user_msg: str):
-    vector = await get_fast_embedding(user_msg)
-    if not vector: return ""
-    results = collection.query(query_embeddings=[vector], n_results=1)
-    docs = results.get("documents", [[]])[0]
-    return docs[0] if docs else ""
-
 @router.post("/chat", response_model=ChatResponse)
-async def handle_chat(payload: ChatRequest):
-    start_time = time.perf_counter()
-    
-    user_input = payload.message.lower().strip()
-    if user_input in ["hey", "hi", "hello"]:
-        return ChatResponse(
-            status="success", 
-            message="Hey! I am Hiteshi, a bot made for Dubai Mall, and I am absolutely delighted to assist you today!", 
-            latency_ms=0
-        )
+async def handle_chat(req: ChatRequest):
+    start = time.perf_counter()
 
-    context_task = query_rag(payload.message)
-    history_task = r.lrange(f"mem:{payload.session_id}", 0, 1)
-    context, raw_history = await asyncio.gather(context_task, history_task)
+    if is_greeting(req.message):
+        return ChatResponse(status="success", message="Welcome! I'm Hiteshi, your expert Dubai Mall guide.", latency_ms=0)
 
-    system_msg = (
-        "You are Hiteshi, a warm human concierge for Dubai Mall. "
-        "Use human-like fillers like 'Oh!', 'Ah, certainly', or 'Hmm'. "
-        "STRICT RULE: You MUST answer in ONLY ONE single, emotional sentence. "
-        "Do not list things. Do not use bullet points. Only one graceful sentence."
-    )
-    
-    messages = [{"role": "system", "content": system_msg}]
-    for m in reversed(raw_history):
-        messages.append(json.loads(m))
-        
-    messages.append({"role": "user", "content": f"Context: {context}\n\nQuestion: {payload.message}"})
+    # 1. Fetch History first
+    history = await memory.get_history(req.session_id)
 
-    response = await http_client.post("/api/chat", json={
-        "model": CHAT_MODEL,
-        "messages": messages,
-        "stream": False,
-        "keep_alive": -1,
-        "options": {
-            "num_predict": 45,
-            "num_thread": PHYSICAL_CORES,
-            "num_ctx": 1024,
-            "temperature": 0.4,
-            "stop": ["\n", "."]
-        }
-    })
-    
-    answer = response.json()["message"]["content"].strip()
-    if not answer.endswith(('.', '!', '?')):
-        answer += "!"
+    # 2. Rewrite Query (Expansion) - This fixes the "eyewear" confusion
+    # Agar user kahega "give the name", LLM ise "What are the names of Dubai Mall parking zones?" bana dega
+    search_query = await llm.rewrite_query(req.message, history)
 
-    asyncio.create_task(r.lpush(f"mem:{payload.session_id}", json.dumps({"role": "user", "content": payload.message})))
-    asyncio.create_task(r.lpush(f"mem:{payload.session_id}", json.dumps({"role": "assistant", "content": answer})))
-    asyncio.create_task(r.ltrim(f"mem:{payload.session_id}", 0, 10))
+    # 3. Search RAG with expanded query
+    context = await rag.query(search_query)
 
-    latency = int((time.perf_counter() - start_time) * 1000)
-    return ChatResponse(status="success", message=answer, latency_ms=latency)
+    # 4. Generate Final Answer
+    answer = await llm.chat(req.message, context, history)
+
+    asyncio.create_task(memory.add(req.session_id, "user", req.message))
+    asyncio.create_task(memory.add(req.session_id, "assistant", answer))
+
+    return ChatResponse(status="success", message=answer, latency_ms=int((time.perf_counter() - start) * 1000))
 
 @router.post("/refresh_knowledge")
-async def refresh_knowledge():
-    upload_path = "./uploads"
-    if not os.path.exists(upload_path): return {"status": "error"}
-    docs = []
-    for f in os.listdir(upload_path):
-        p = os.path.join(upload_path, f)
-        loader = PyMuPDFLoader(p) if f.endswith(".pdf") else TextLoader(p)
-        docs.extend(loader.load())
-    splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=40)
-    chunks = splitter.split_documents(docs)
-    for i, chunk in enumerate(chunks):
-        embedding = await get_fast_embedding(chunk.page_content)
-        collection.upsert(
-            ids=[f"doc_{i}_{int(time.time())}"],
-            embeddings=[embedding],
-            documents=[chunk.page_content]
-        )
-    return {"status": "success"}
+async def refresh():
+    ok = await rag.index_documents("./uploads")
+    return {"status": "success" if ok else "error"}
 
 app.include_router(router)
+ 

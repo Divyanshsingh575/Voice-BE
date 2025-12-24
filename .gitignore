@@ -1,12 +1,43 @@
-/venv
-\venv
-/venv*
-venv*
-/chroma_db
-chroma_db
-/uploads
-uploads
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environment
+venv/
+env/
 .env
-env
-/.env
-\.env
+.venv/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Logs
+*.log
+logs/
+
+# Database
+db.sqlite3
+*.db
+chroma_db/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Project specific
+data/
+downloads/
+models_cache/
+ 
+chroma_db
+/chroma_db
+\chroma_db
+chroma_db*
+*chroma_db
+\chroma_db*
+chroma_db/**
