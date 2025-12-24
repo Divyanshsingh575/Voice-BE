@@ -12,12 +12,13 @@ from fastapi import FastAPI, APIRouter
 from pydantic import BaseModel, Field
 from langchain_community.document_loaders import PyMuPDFLoader, TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-
+from together import AsyncTogether
+from core.config import settings
 
 CHAT_MODEL = "llama3"
 EMBED_MODEL = "mxbai-embed-large"
 PHYSICAL_CORES = psutil.cpu_count(logical=False) or 4
-
+get_setting = settings()
 
 def is_greeting(msg: str) -> bool:
     msg = msg.lower().strip()
@@ -76,10 +77,17 @@ class RAGManager:
         return True
 
 # ==================== LLM ENGINE ====================
+
+
+# Replace with your actual API key
+TOGETHER_API_KEY = get_setting.TOGETHER_API_KEY
+
 class LLMEngine:
     def __init__(self):
-        self.chat_model = CHAT_MODEL
-        # Identity focused dynamic prompt
+        self.chat_model = "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo"
+        self.client = AsyncTogether(api_key=TOGETHER_API_KEY)
+        
+        # Identity focused dynamic prompt (Kept exactly as requested)
         self.system_prompt = (
             "You are Hiteshi, the ultimate Dubai Mall concierge. "
             "Use the provided context and conversation history to answer. "
@@ -90,33 +98,38 @@ class LLMEngine:
         )
 
     async def rewrite_query(self, question: str, history: List[dict]) -> str:
-        """Saves context by merging user question with last message if needed"""
+        """Ab yeh poori history scan karega taaki context miss na ho"""
         if len(history) == 0:
             return question
 
-        # Last message context nikalne ke liye ek fast call
-        last_msg = history[-1]['content']
+        # Pehle sirf last_msg tha, ab poora context string banaya hai
+        full_history_text = "\n".join([f"{m['role']}: {m['content']}" for m in history])
+        
         rewrite_prompt = (
-            f"Based on the conversation history, rewrite this user question to be a complete search query.\n"
-            f"History: {last_msg}\n"
+            f"Based on the entire conversation history, rewrite this user question to be a complete search query.\n"
+            f"History: {full_history_text}\n"
             f"User: {question}\n"
             f"Complete Query:"
         )
 
-        res = ollama.generate(model=self.chat_model, prompt=rewrite_prompt, options={"num_predict": 20})
-        return res["response"].strip()
+        res = await self.client.chat.completions.create(
+            model=self.chat_model,
+            messages=[{"role": "user", "content": rewrite_prompt}],
+            max_tokens=50,
+            temperature=0.1 
+        )
+        return res.choices[0].message.content.strip()
 
     async def chat(self, question: str, context: str, history: List[dict]) -> str:
-        history_str = "\n".join([f"{m['role']}: {m['content']}" for m in history[-3:]])
+        # Ab history_str mein slice [-3:] hata diya hai taaki poori chat include ho
+        history_str = "\n".join([f"{m['role']}: {m['content']}" for m in history])
 
-        # Dynamic Prompt with Permanent Global Knowledge Restriction
+        # Dynamic Prompt with Permanent Global Knowledge Restriction (Kept exactly same)
         system_instruction = (
             f"You are Hiteshi, the dedicated concierge of Dubai Mall. "
             f"Your expertise is EXCLUSIVELY limited to Dubai Mall services, shopping, and experiences.\n\n"
-
             f"CONVERSATION HISTORY:\n{history_str}\n\n"
             f"MALL DIRECTORY DATA (Your Only Source):\n{context}\n\n"
-
             f"GUEST QUESTION: {question}\n\n"
             f"STRICT RULES:\n"
             f"1. GROUNDING: Use ONLY the provided MALL DIRECTORY DATA to answer. Do not use any outside knowledge.\n"
@@ -128,25 +141,23 @@ class LLMEngine:
 
         print(f"DEBUG - Context passed: {context}")
 
-        res = ollama.chat(
-            model=CHAT_MODEL,
+        # Together AI call with full context
+        res = await self.client.chat.completions.create(
+            model=self.chat_model,
             messages=[{"role": "system", "content": system_instruction}],
-            options={
-                "num_predict": 150,
-                "temperature": 0.2, # Temperature kam rakha hai taaki model extra 'fatafat' ya global baatein na kare
-                "num_ctx": 4096
-            }
+            max_tokens=150,
+            temperature=0.2,
+            stop=["<|eot_id|>", "<|ref_id|>"] 
         )
 
-        return res["message"]["content"].strip()
+        return res.choices[0].message.content.strip()
 
-# ==================== MEMORY ====================
+
 class MemoryManager:
     def __init__(self):
         self.redis = redis.from_url("redis://localhost:6379", decode_responses=True)
-
-    async def get_history(self, session_id: str, limit=2) -> List[dict]:
-        raw = await self.redis.lrange(f"mem:{session_id}", 0, limit - 1)
+    async def get_history(self, session_id: str) -> List[dict]:
+        raw = await self.redis.lrange(f"mem:{session_id}", 0, -1)
         return [json.loads(x) for x in reversed(raw)]
 
     async def add(self, session_id: str, role: str, content: str):
@@ -154,9 +165,8 @@ class MemoryManager:
             f"mem:{session_id}",
             json.dumps({"role": role, "content": content})
         )
-        await self.redis.ltrim(f"mem:{session_id}", 0, 10)
+        await self.redis.ltrim(f"mem:{session_id}", 0, 100)
 
-# ==================== API ====================
 app = FastAPI(title="Hiteshi Dubai Mall Bot")
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -180,19 +190,10 @@ async def handle_chat(req: ChatRequest):
     if is_greeting(req.message):
         return ChatResponse(status="success", message="Welcome! I'm Hiteshi, your expert Dubai Mall guide.", latency_ms=0)
 
-    # 1. Fetch History first
     history = await memory.get_history(req.session_id)
-
-    # 2. Rewrite Query (Expansion) - This fixes the "eyewear" confusion
-    # Agar user kahega "give the name", LLM ise "What are the names of Dubai Mall parking zones?" bana dega
     search_query = await llm.rewrite_query(req.message, history)
-
-    # 3. Search RAG with expanded query
     context = await rag.query(search_query)
-
-    # 4. Generate Final Answer
     answer = await llm.chat(req.message, context, history)
-
     asyncio.create_task(memory.add(req.session_id, "user", req.message))
     asyncio.create_task(memory.add(req.session_id, "assistant", answer))
 
