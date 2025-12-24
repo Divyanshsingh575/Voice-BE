@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
     BOOTSTRAP_TOKEN: str = "dev_bootstrap_token"
+    TOGETHER_API_KEY :str
 
 
 settings = Settings()
