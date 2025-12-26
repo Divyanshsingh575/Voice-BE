@@ -12,6 +12,7 @@ class TokenResponse(BaseModel):
     refresh_token: str
     token_type: str = "bearer"
     role: str
+    session_id: str
 
 
 class BootstrapUserUpsertRequest(BaseModel):
