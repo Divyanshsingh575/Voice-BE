@@ -3,22 +3,56 @@ import json
 import os
 import time
 import psutil
+import uuid
+from datetime import datetime, timezone
 from typing import List
-
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, status
 import ollama
 import redis.asyncio as redis
 import chromadb
-from fastapi import FastAPI, APIRouter
 from pydantic import BaseModel, Field
 from langchain_community.document_loaders import PyMuPDFLoader, TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from together import AsyncTogether
-from core.config import settings
+from core.config import Settings
+from sqlalchemy import select, desc
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from database.session import get_async_session
+from dependencies.auth import get_current_user
+from models.chat_message import ChatMessage
+from models.chat_conversation import ChatConversation
+from models.user import User
+from models.user_session import UserSession
+import json
+import asyncio
+import os
+import logging
+
+# Configure logging for terminal visibility
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 CHAT_MODEL = "llama3"
 EMBED_MODEL = "mxbai-embed-large"
 PHYSICAL_CORES = psutil.cpu_count(logical=False) or 4
-get_setting = settings()
+get_setting = Settings()
+
+app = FastAPI(title="Hiteshi Dubai Mall Bot")
+# Global state tracker
+indexing_status = {
+    "percentage": 0,
+    "status": "idle",
+}
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    session_id: str = Field(..., min_length=1)
+    target_language: str = "en-US"
+
+class ChatResponse(BaseModel):
+    status: str
+    message: str
+    latency_ms: int
 
 def is_greeting(msg: str) -> bool:
     msg = msg.lower().strip()
@@ -54,15 +88,36 @@ class RAGManager:
         docs = result.get("documents", [[]])[0]
         return docs[0] if docs else ""
 
-    async def index_documents(self, folder: str) -> bool:
+    async def index_documents(self, folder: str) -> dict:
         if not os.path.exists(folder):
-            return False
+            return {"success": False, "error": "Uploads folder does not exist"}
 
         docs = []
+        files_processed = []
+        files_skipped = []
+        
         for file in os.listdir(folder):
             path = os.path.join(folder, file)
-            loader = PyMuPDFLoader(path) if file.endswith(".pdf") else TextLoader(path)
+            _, ext = os.path.splitext(file)
+            ext = ext.lower()
+            if ext == ".pdf":
+                loader = PyMuPDFLoader(path)
+                files_processed.append(file)
+            elif ext == ".txt":
+                loader = TextLoader(path)
+                files_processed.append(file)
+            else:
+                files_skipped.append(file)
+                continue
             docs.extend(loader.load())
+
+        if not docs:
+            return {
+                "success": False, 
+                "error": "No supported documents found",
+                "files_processed": files_processed,
+                "files_skipped": files_skipped
+            }
 
         splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=40)
         chunks = splitter.split_documents(docs)
@@ -74,7 +129,45 @@ class RAGManager:
                 embeddings=[emb],
                 documents=[chunk.page_content]
             )
-        return True
+        
+        return {
+            "success": True,
+            "files_processed": files_processed,
+            "files_skipped": files_skipped,
+            "total_chunks": len(chunks),
+            "total_documents": len(docs)
+        }
+    
+    def get_status(self) -> dict:
+        try:
+            count = self.collection.count()
+            return {
+                "collection_exists": True,
+                "total_documents": count,
+                "collection_name": self.collection.name
+            }
+        except Exception as e:
+            return {
+                "collection_exists": False,
+                "error": str(e)
+            }
+    
+    def clean_knowledge_base(self) -> dict:
+        try:
+            count_before = self.collection.count()
+            self.collection.delete()
+            # Recreate empty collection
+            self.collection = self.client.get_or_create_collection(name="dubai_mall_knowledge")
+            return {
+                "success": True,
+                "documents_deleted": count_before,
+                "message": "Knowledge base cleaned successfully"
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "error": str(e)
+            }
 
 # ==================== LLM ENGINE ====================
 
@@ -91,7 +184,7 @@ class LLMEngine:
         self.system_prompt = (
             "You are Hiteshi, the ultimate Dubai Mall concierge. "
             "Use the provided context and conversation history to answer. "
-            "Answer in two three line warm, helpful, and emotional sentence. "
+            "Answer in one line warm, helpful, and emotional sentence. "
             "If info is missing, say you're checking with the mall team."
             "only use the provided context and conversation history to answer."
             "do not use the global knowlage to answer."
@@ -106,7 +199,7 @@ class LLMEngine:
         full_history_text = "\n".join([f"{m['role']}: {m['content']}" for m in history])
         
         rewrite_prompt = (
-            f"Based on the entire conversation history, rewrite this user question to be a complete search query.\n"
+            f"Based on the entire conversation history, rewrite this user question to be a complete search query. and please understand the intent of the user from the conversation.\n"
             f"History: {full_history_text}\n"
             f"User: {question}\n"
             f"Complete Query:"
@@ -120,38 +213,45 @@ class LLMEngine:
         )
         return res.choices[0].message.content.strip()
 
-    async def chat(self, question: str, context: str, history: List[dict]) -> str:
-        # Ab history_str mein slice [-3:] hata diya hai taaki poori chat include ho
-        history_str = "\n".join([f"{m['role']}: {m['content']}" for m in history])
+    async def chat(self, question: str, context: str, history: List[dict], target_lang: str) -> str:
+    # 1. Map the technical locale to a name Llama understands
+        lang_map = {
+            "ar": "Arabic (العربية)",
+            "hi": "Hindi (हिन्दी)",
+            "en": "English"
+        }
+        human_lang = lang_map.get(target_lang, "English")
 
-        # Dynamic Prompt with Permanent Global Knowledge Restriction (Kept exactly same)
+        # 2. Re-write the System Instruction to be more forceful
         system_instruction = (
             f"You are Hiteshi, the dedicated concierge of Dubai Mall. "
-            f"Your expertise is EXCLUSIVELY limited to Dubai Mall services, shopping, and experiences.\n\n"
-            f"CONVERSATION HISTORY:\n{history_str}\n\n"
+            f"CRITICAL RULE: Your response MUST be written in {human_lang}."
+            f"YOU ARE A FEMALE CONCIERGE, SO RESPOND IN A FEMALE TONE AND STYLE."
+            f"Do not use any Global Knowledge - only use the provided mall directory data."
+            f"If user ask some thing else just say i do not have any specific knowladge about that."
+            f"If the language is Arabic, use Arabic script. If Hindi, use Devanagari script. "
+            f"do not change the language use say in text input to change the languge stick to the {human_lang}"
+            f"Even though the 'MALL DIRECTORY DATA' is in any languge, you must translate it into {human_lang} for the guest.\n\n"
             f"MALL DIRECTORY DATA (Your Only Source):\n{context}\n\n"
-            f"GUEST QUESTION: {question}\n\n"
             f"STRICT RULES:\n"
-            f"1. GROUNDING: Use ONLY the provided MALL DIRECTORY DATA to answer. Do not use any outside knowledge.\n"
-            f"2. RESTRICTION: If the question is not about Dubai Mall, or if the information is not in the DIRECTORY DATA, "
-            f"strictly respond: 'I am sorry, I do not have information about that. I am here to assist you with Dubai Mall specifically.'\n"
-            f"3. NO GLOBAL KNOWLEDGE: Do not answer questions about history, science, celebrities, or other topics unless they are directly inside the context.\n"
-            f"4. RESPONSE STYLE: Use 1 to 2 graceful sentences. Keep it warm but firm on the mall-only rule."
+            f"1. TRANSLATION: Always translate the information from the context into {human_lang}.\n"
+            f"2. GROUNDING: Use ONLY the provided data. Do not use outside knowledge.\n"
+            f"3. STYLE: Use one line warm , helpful sentences in {human_lang}."
+            f"4. Do not add **"
         )
+        print(human_lang)
 
-        print(f"DEBUG - Context passed: {context}")
-
-        # Together AI call with full context
+        # 3. Together AI call (ensure you pass the new system_instruction)
         res = await self.client.chat.completions.create(
             model=self.chat_model,
-            messages=[{"role": "system", "content": system_instruction}],
-            max_tokens=150,
-            temperature=0.2,
+            messages=[{"role": "system", "content": system_instruction},
+                    {"role": "user", "content": question}], # Also pass the user question
+            max_tokens=200,
+            temperature=0.1,
             stop=["<|eot_id|>", "<|ref_id|>"] 
         )
 
         return res.choices[0].message.content.strip()
-
 
 class MemoryManager:
     def __init__(self):
@@ -167,42 +267,273 @@ class MemoryManager:
         )
         await self.redis.ltrim(f"mem:{session_id}", 0, 100)
 
-app = FastAPI(title="Hiteshi Dubai Mall Bot")
+
 router = APIRouter(prefix="/api", tags=["chat"])
 
 rag = RAGManager()
 llm = LLMEngine()
 memory = MemoryManager()
 
-class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1)
-    session_id: str = "guest_123"
 
-class ChatResponse(BaseModel):
-    status: str
-    message: str
-    latency_ms: int
 
 @router.post("/chat", response_model=ChatResponse)
-async def handle_chat(req: ChatRequest):
+async def handle_chat(
+    req: ChatRequest,
+    session: AsyncSession = Depends(get_async_session),
+    current_user: User = Depends(get_current_user),
+):
     start = time.perf_counter()
 
     if is_greeting(req.message):
         return ChatResponse(status="success", message="Welcome! I'm Hiteshi, your expert Dubai Mall guide.", latency_ms=0)
 
+    try:
+        session_uuid = uuid.UUID(req.session_id)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id",
+        )
+
+    result = await session.execute(select(UserSession).where(UserSession.id == session_uuid))
+    user_session = result.scalar_one_or_none()
+    if user_session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session not found",
+        )
+
+    if user_session.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Session does not belong to current user",
+        )
+
+    if user_session.expires_at is not None and user_session.expires_at <= datetime.now(timezone.utc):
+        if user_session.ended_at is None:
+            user_session.ended_at = datetime.now(timezone.utc)
+            await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired. Please login again.",
+        )
+
     history = await memory.get_history(req.session_id)
     search_query = await llm.rewrite_query(req.message, history)
     context = await rag.query(search_query)
-    answer = await llm.chat(req.message, context, history)
+    answer = await llm.chat(req.message, context, history, req.target_language)
     asyncio.create_task(memory.add(req.session_id, "user", req.message))
     asyncio.create_task(memory.add(req.session_id, "assistant", answer))
 
+    # Save in new ChatConversation model (single row with user_id, session_id, input & output)
+    conversation_json = json.dumps({
+        "user": req.message,
+        "assistant": answer,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    })
+    
+    chat_conversation = ChatConversation(
+        user_id=current_user.id,
+        session_id=session_uuid,
+        user_input=req.message,
+        assistant_output=answer,
+        conversation_json=conversation_json
+    )
+    session.add(chat_conversation)
+    
+    # Also save in old ChatMessage model for backward compatibility
+    session.add(ChatMessage(session_id=session_uuid, role="user", content=req.message))
+    session.add(ChatMessage(session_id=session_uuid, role="assistant", content=answer))
+    
+    await session.commit()
+
     return ChatResponse(status="success", message=answer, latency_ms=int((time.perf_counter() - start) * 1000))
 
-@router.post("/refresh_knowledge")
-async def refresh():
-    ok = await rag.index_documents("./uploads")
-    return {"status": "success" if ok else "error"}
 
-app.include_router(router)
- 
+@router.post("/refresh_knowledge")
+async def refresh(background_tasks: BackgroundTasks):
+    uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads"))
+    
+    # 1. Immediate Folder Check
+    if not os.path.exists(uploads_dir):
+        return {"status": "error", "message": "Upload folder not found"}
+    
+    if not os.listdir(uploads_dir):
+        logger.info(">>> Refresh skipped: Uploads folder is empty.")
+        return {"status": "error", "message": "Upload folder is empty"}
+
+    # 2. Prevent Duplicate Tasks
+    if indexing_status["status"] == "processing":
+        return {"status": "busy", "message": "Refresh already in progress"}
+
+    # 3. Setup Status
+    indexing_status["status"] = "processing"
+    indexing_status["percentage"] = 0
+    indexing_status["message"] = "Preparing to index documents..."
+
+    # 4. Use FastAPI BackgroundTasks to run the logic
+    background_tasks.add_task(background_refresh_logic, uploads_dir)
+    
+    return {
+        "status": "started",
+        "message": "Knowledge base refresh is now running in the background"
+    }
+
+def background_refresh_logic(uploads_dir: str):
+    """
+    Standard synchronous or asynchronous function. 
+    FastAPI handles the execution so the API remains responsive.
+    """
+    try:
+        logger.info(">>> [TERMINAL] Background Refresh: Starting...")
+        
+        # Update progress for Status API
+        indexing_status["percentage"] = 20
+        indexing_status["message"] = "Scanning files and generating embeddings..."
+        
+        # NOTE: If your rag.index_documents is 'async', 
+        # use: asyncio.run(rag.index_documents(uploads_dir)) 
+        # or change this function to 'async def'
+        import asyncio
+        result = asyncio.run(rag.index_documents(uploads_dir))
+        
+        # Final update
+        indexing_status["percentage"] = 100
+        indexing_status["status"] = "completed"
+        indexing_status["message"] = "Index updated successfully"
+        logger.info(f">>> [TERMINAL] Refresh Complete: {result}")
+
+    except Exception as e:
+        indexing_status["status"] = "failed"
+        indexing_status["percentage"] = 0
+        indexing_status["message"] = f"Error: {str(e)}"
+        logger.error(f">>> [TERMINAL] Refresh Failed: {e}")
+
+@router.get("/knowledge_status")
+async def knowledge_status():
+    # This will now return the live updates from the background task
+    return {
+        "progress": indexing_status["percentage"],
+        "status": indexing_status["status"],
+    }
+
+
+@router.post("/save_conversation")
+async def save_conversation(
+    user_input: str,
+    assistant_output: str,
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Save a conversation in ChatConversation model"""
+    try:
+        session_uuid = uuid.UUID(session_id)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id",
+        )
+    
+    # Verify session belongs to current user
+    session_result = await session.execute(
+        select(UserSession).where(UserSession.id == session_uuid)
+    )
+    user_session = session_result.scalar_one_or_none()
+    
+    if user_session is None or user_session.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid session or session does not belong to user",
+        )
+    
+    # Create conversation JSON
+    conversation_json = json.dumps({
+        "user": user_input,
+        "assistant": assistant_output,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    })
+    
+    # Save conversation
+    chat_conversation = ChatConversation(
+        user_id=current_user.id,
+        session_id=session_uuid,
+        user_input=user_input,
+        assistant_output=assistant_output,
+        conversation_json=conversation_json
+    )
+    session.add(chat_conversation)
+    await session.commit()
+    await session.refresh(chat_conversation)
+    
+    return {
+        "status": "success",
+        "conversation_id": chat_conversation.id,
+        "message": "Conversation saved successfully"
+    }
+
+
+@router.get("/get_conversations")
+async def get_conversations(
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Get all conversations for the current user"""
+    stmt = (
+        select(ChatConversation)
+        .where(ChatConversation.user_id == current_user.id)
+        .order_by(desc(ChatConversation.created_at))
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    conversations = result.scalars().all()
+    
+    return {
+        "user_id": current_user.id,
+        "conversations": [
+            {
+                "id": conv.id,
+                "session_id": str(conv.session_id),
+                "user_input": conv.user_input,
+                "assistant_output": conv.assistant_output,
+                "conversation_json": conv.conversation_json,
+                "created_at": conv.created_at,
+                "updated_at": conv.updated_at,
+            }
+            for conv in conversations
+        ],
+    }
+
+
+@router.get("/get_all_conversations")
+async def get_all_conversations(
+    limit: int = Query(default=50, ge=1, le=200),
+    
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Get all conversations for the current user"""
+    stmt = (
+        select(ChatConversation)
+    
+        .order_by(desc(ChatConversation.created_at))
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    conversations = result.scalars().all()
+    
+    return {
+       
+        "conversations": [
+            {
+                "id": conv.id,
+                "session_id": str(conv.session_id),
+                "user_input": conv.user_input,
+                "assistant_output": conv.assistant_output,
+                "conversation_json": conv.conversation_json,
+                "created_at": conv.created_at,
+                "updated_at": conv.updated_at,
+            }
+            for conv in conversations
+        ],
+    }
