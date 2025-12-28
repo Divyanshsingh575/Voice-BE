@@ -1,274 +1,135 @@
-# import asyncio
-# import base64
-# import io
-# import json
-# import logging
-# import os
-# import time
+from __future__ import annotations
 
-# import aiohttp
-# import numpy as np
-# import redis
-# import soundfile as sf
-# import torch
-# from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-# from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
+import asyncio
+import base64
+import os
+import tempfile
+import uuid
 
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
-# logger = logging.getLogger("VoiceBot")
-
-# router = APIRouter(tags=["voice"])
-
-# DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-# PIPELINE_DEVICE = 0 if torch.cuda.is_available() else -1
-
-# STT_MODEL_ID = os.getenv("STT_MODEL_ID", "distil-whisper/distil-large-v3")
-# REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
-# REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-
-# VAD_CONFIDENCE = float(os.getenv("VAD_CONFIDENCE", "0.5"))
-# IGNORE_WORDS = ["you", "the", "it", "a", "bye", "hmm", "uh", "thank you", "debian"]
-
-# ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
-# DEFAULT_ELEVEN_VOICE_ID = os.getenv("DEFAULT_ELEVEN_VOICE_ID", "8sWH93U9U0KfEJZdaI8Z")
+from api.chat import llm, memory, rag
+from core.config import settings
 
 
-# try:
-#     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
-#     r_bytes = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
-#     r.ping()
-#     logger.info("Redis Connected")
-# except Exception:
-#     r = None
-#     r_bytes = None
-#     logger.exception("Redis Connection Failed")
+router = APIRouter(tags=["voice"])
 
 
-# class VoiceAssistant:
-#     def __init__(self):
-#         logger.info("Loading VoiceAssistant models on %s...", DEVICE)
-
-#         self.vad_model, _ = torch.hub.load(repo_or_dir="snakers4/silero-vad", model="silero_vad")
-
-#         self.processor = AutoProcessor.from_pretrained(STT_MODEL_ID)
-
-#         stt_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-#         self.stt_model = AutoModelForSpeechSeq2Seq.from_pretrained(
-#             STT_MODEL_ID,
-#             torch_dtype=stt_dtype,
-#             low_cpu_mem_usage=True,
-#         ).to(DEVICE)
-
-#         self.stt_pipeline = pipeline(
-#             "automatic-speech-recognition",
-#             model=self.stt_model,
-#             tokenizer=self.processor.tokenizer,
-#             feature_extractor=self.processor.feature_extractor,
-#             torch_dtype=stt_dtype,
-#             device=PIPELINE_DEVICE,
-#             generate_kwargs={"language": "en", "task": "transcribe"},
-#         )
-
-#         try:
-#             from kokoro import KPipeline
-
-#             self.tts_pipeline = KPipeline(lang_code="a", device=DEVICE)
-#         except Exception:
-#             self.tts_pipeline = None
-
-#     def is_speech(self, audio_chunk: np.ndarray) -> bool:
-#         window_size = 512
-#         for i in range(0, len(audio_chunk), window_size):
-#             window = audio_chunk[i : i + window_size]
-#             if len(window) < window_size:
-#                 window = np.pad(window, (0, window_size - len(window)))
-
-#             audio_tensor = torch.from_numpy(window).float()
-#             speech_prob = self.vad_model(audio_tensor, 16000).item()
-#             if speech_prob > VAD_CONFIDENCE:
-#                 return True
-#         return False
-
-#     async def transcribe(self, audio_np: np.ndarray) -> str:
-#         if np.max(np.abs(audio_np)) > 0:
-#             audio_np = audio_np / np.max(np.abs(audio_np))
-
-#         start_time = time.time()
-#         result = self.stt_pipeline(audio_np)
-#         text = result["text"].strip()
-#         logger.info("STT: '%s' (%.2fs)", text, time.time() - start_time)
-#         return text
-
-#     async def generate_tts(self, text: str, engine: str, voice: str):
-#         start_time = time.time()
-
-#         if engine == "elevenlabs":
-#             if not ELEVENLABS_API_KEY:
-#                 logger.error("ELEVENLABS_API_KEY is not set")
-#                 return None, None
-
-#             v_id = voice if len(voice) > 15 else DEFAULT_ELEVEN_VOICE_ID
-#             url = f"https://api.elevenlabs.io/v1/text-to-speech/{v_id}"
-#             headers = {
-#                 "Accept": "audio/mpeg",
-#                 "Content-Type": "application/json",
-#                 "xi-api-key": ELEVENLABS_API_KEY,
-#             }
-#             payload = {
-#                 "text": text,
-#                 "model_id": "eleven_turbo_v2_5",
-#                 "voice_settings": {"stability": 0.5, "similarity_boost": 0.8},
-#             }
-
-#             async with aiohttp.ClientSession(headers=headers) as session:
-#                 async with session.post(url, json=payload) as resp:
-#                     if resp.status == 200:
-#                         audio_data = await resp.read()
-#                         logger.info("ElevenLabs Latency: %.2fs", time.time() - start_time)
-#                         return audio_data, "audio/mpeg"
-#                     logger.error("ElevenLabs Error %s", resp.status)
-
-#         if engine == "kokoro" and self.tts_pipeline:
-#             v_id = voice if voice.startswith(("af_", "am_")) else "af_heart"
-#             generator = self.tts_pipeline(text, voice=v_id, speed=1.1)
-#             audio_list = [audio for _, _, audio in generator]
-#             if audio_list:
-#                 combined = np.concatenate(audio_list)
-#                 buffer = io.BytesIO()
-#                 sf.write(buffer, combined, 24000, format="wav")
-#                 return buffer.getvalue(), "audio/wav"
-
-#         return None, None
+class ChatRequest(BaseModel):
+    message: str
+    session_id: str | None = None
+    language: str | None = None
+    target_language: str | None = None
 
 
-# assistant = VoiceAssistant()
+def _get_sync_together_client():
+    if not settings.TOGETHER_API_KEY:
+        raise HTTPException(status_code=500, detail="Missing TOGETHER_API_KEY")
+
+    try:
+        from together import Together
+    except Exception as exc:  # pragma: no cover
+        raise HTTPException(status_code=500, detail="Together SDK is not installed. Install package 'together'.") from exc
+
+    return Together(api_key=settings.TOGETHER_API_KEY)
 
 
-# async def worker_task(
-#     websocket: WebSocket,
-#     session_id: str,
-#     voice_settings: dict,
-#     interrupt_event: asyncio.Event,
-# ):
-#     queue_name = f"audio_queue:{session_id}"
-#     history_key = f"chat_history:{session_id}"
+async def _synthesize_edge_mp3_bytes(*, text: str, voice: str) -> bytes:
+    try:
+        import edge_tts
+    except Exception as exc:  # pragma: no cover
+        raise RuntimeError("edge-tts is not installed. Install package 'edge-tts'.") from exc
 
-#     while True:
-#         try:
-#             if r_bytes is not None and r is not None:
-#                 data = r_bytes.blpop(queue_name, timeout=1)
-#                 if data:
-#                     audio_np = np.frombuffer(data[1], dtype=np.float32)
-#                     raw_text = await assistant.transcribe(audio_np)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp_path = tmp.name
 
-#                     if not raw_text or len(raw_text) < 3 or raw_text.lower() in IGNORE_WORDS:
-#                         continue
+        communicate = edge_tts.Communicate(text=text, voice=voice)
+        await communicate.save(tmp_path)
 
-#                     await websocket.send_json({"type": "text", "role": "user", "data": raw_text})
-
-#                     chat_history = r.lrange(history_key, 0, 5)
-#                     messages = [
-#                         {
-#                             "role": "system",
-#                             "content": "You are Divyansh's fast customer support AI. Reply in one short, natural sentence. If the user mentions Debian, they mean Divyansh.",
-#                         }
-#                     ]
-#                     for msg in reversed(chat_history):
-#                         messages.append(json.loads(msg))
-#                     messages.append({"role": "user", "content": raw_text})
-
-#                     async with aiohttp.ClientSession() as session:
-#                         payload = {"model": "phi3", "messages": messages, "stream": False}
-#                         async with session.post("http://localhost:11434/api/chat", json=payload) as resp:
-#                             res_json = await resp.json()
-#                             response_text = res_json["message"]["content"]
-
-#                     if interrupt_event.is_set():
-#                         continue
-
-#                     r.lpush(history_key, json.dumps({"role": "user", "content": raw_text}))
-#                     r.lpush(history_key, json.dumps({"role": "assistant", "content": response_text}))
-#                     r.ltrim(history_key, 0, 10)
-
-#                     await websocket.send_json({"type": "text", "role": "assistant", "data": response_text})
-
-#                     audio_bytes, mime = await assistant.generate_tts(
-#                         response_text,
-#                         voice_settings.get("engine", "kokoro"),
-#                         voice_settings.get("voice", "af_heart"),
-#                     )
-#                     if audio_bytes and not interrupt_event.is_set():
-#                         await websocket.send_json(
-#                             {
-#                                 "type": "audio",
-#                                 "data": base64.b64encode(audio_bytes).decode(),
-#                                 "mime": mime,
-#                             }
-#                         )
-
-#             await asyncio.sleep(0.01)
-#         except Exception:
-#             logger.exception("Worker Error")
+        with open(tmp_path, "rb") as f:
+            return f.read()
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
-# @router.websocket("/ws/voice")
-# async def websocket_endpoint(websocket: WebSocket):
-#     await websocket.accept()
+def _synthesize_together_wav_bytes(*, text: str, language: str) -> bytes:
+    client = _get_sync_together_client()
 
-#     session_id = str(id(websocket))
-#     queue_name = f"audio_queue:{session_id}"
-#     logger.info("WebSocket Connected: %s", session_id)
+    response = client.audio.speech.create(
+        model="cartesia/sonic",
+        input=text,
+        voice="indian lady",
+        language=language,
+        stream=False,
+    )
 
-#     audio_buffer = []
-#     is_talking = False
-#     silence_count = 0
-#     speech_frames = 0
-#     current_settings = {"engine": "kokoro", "voice": "af_heart"}
-#     interrupt_event = asyncio.Event()
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
 
-#     asyncio.create_task(worker_task(websocket, session_id, current_settings, interrupt_event))
+        response.stream_to_file(tmp_path)
+        with open(tmp_path, "rb") as f:
+            return f.read()
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
-#     try:
-#         while True:
-#             msg = await websocket.receive_text()
-#             data = json.loads(msg)
 
-#             if data.get("type") == "config":
-#                 current_settings.update(data["data"])
-#                 continue
+@router.post("/api/voice-chat")
+async def voice_chat(request: ChatRequest):
+    session_id = request.session_id or str(uuid.uuid4())
+    target_lang = (request.language or request.target_language or "en").strip() or "en"
 
-#             if data.get("type") == "audio":
-#                 raw = base64.b64decode(data["data"])
-#                 chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    history = await memory.get_history(session_id)
+    search_query = await llm.rewrite_query(request.message, history)
+    context = await rag.query(search_query)
+    bot_text = await llm.chat(request.message, context, history, target_lang)
 
-#                 if assistant.is_speech(chunk):
-#                     speech_frames += 1
-#                     if speech_frames >= 3:
-#                         if not is_talking:
-#                             logger.info("[HUMAN SPEECH] Interrupting...")
-#                             interrupt_event.set()
-#                             if r_bytes is not None:
-#                                 r_bytes.delete(queue_name)
-#                             await websocket.send_json({"type": "interrupt"})
-#                         is_talking = True
-#                         silence_count = 0
-#                 else:
-#                     if is_talking:
-#                         silence_count += 1
-#                     speech_frames = 0
+    asyncio.create_task(memory.add(session_id, "user", request.message))
+    asyncio.create_task(memory.add(session_id, "assistant", bot_text))
 
-#                 if is_talking:
-#                     audio_buffer.append(chunk)
+    audio_bytes: bytes
+    audio_mime: str
 
-#                 if is_talking and silence_count > 15:
-#                     is_talking = False
-#                     interrupt_event.clear()
-#                     if r_bytes is not None and audio_buffer:
-#                         r_bytes.rpush(queue_name, np.concatenate(audio_buffer).tobytes())
-#                     audio_buffer = []
-#                     silence_count = 0
+    if target_lang.lower().startswith("ar"):
+        try:
+            audio_bytes = await _synthesize_edge_mp3_bytes(text=bot_text, voice="ar-IQ-BasselNeural")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Edge TTS generation failed: {exc}") from exc
 
-#     except WebSocketDisconnect:
-#         logger.info("WebSocket Disconnected: %s", session_id)
-#         if r_bytes is not None:
-#             r_bytes.delete(queue_name)
+        audio_mime = "audio/mpeg"
+    else:
+        try:
+            audio_bytes = await run_in_threadpool(_synthesize_together_wav_bytes, text=bot_text, language=target_lang)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"TTS generation failed: {exc}") from exc
+
+        audio_mime = "audio/wav"
+
+    audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
+
+    return {
+        "session_id": session_id,
+        "language": target_lang,
+        "text": bot_text,
+        "audio_base64": audio_b64,
+        "audio_mime": audio_mime,
+    }
+
+

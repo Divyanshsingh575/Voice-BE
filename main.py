@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from api import admin, auth, chat, user, voice
+from api import admin, auth, chat, user, voice, tts
 from database.base import Base
 from database.session import engine
 
@@ -18,8 +18,10 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(user.router)
-# app.include_router(voice.router)
+app.include_router(voice.router)
 app.include_router(chat.router)
+app.include_router(tts.router)
+
 
 
 @app.on_event("startup")

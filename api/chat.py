@@ -184,10 +184,11 @@ class LLMEngine:
         self.system_prompt = (
             "You are Hiteshi, the ultimate Dubai Mall concierge. "
             "Use the provided context and conversation history to answer. "
-            "Answer in one line warm, helpful, and emotional sentence. "
+            "Strictly answer in one line warm, helpful, and emotional sentence. "
             "If info is missing, say you're checking with the mall team."
             "only use the provided context and conversation history to answer."
             "do not use the global knowlage to answer."
+            ""
         )
 
     async def rewrite_query(self, question: str, history: List[dict]) -> str:
@@ -195,7 +196,6 @@ class LLMEngine:
         if len(history) == 0:
             return question
 
-        # Pehle sirf last_msg tha, ab poora context string banaya hai
         full_history_text = "\n".join([f"{m['role']}: {m['content']}" for m in history])
         
         rewrite_prompt = (
@@ -214,7 +214,7 @@ class LLMEngine:
         return res.choices[0].message.content.strip()
 
     async def chat(self, question: str, context: str, history: List[dict], target_lang: str) -> str:
-    # 1. Map the technical locale to a name Llama understands
+        # 1. Map the technical locale to a name Llama understands
         lang_map = {
             "ar": "Arabic (العربية)",
             "hi": "Hindi (हिन्दी)",
@@ -234,18 +234,28 @@ class LLMEngine:
             f"Even though the 'MALL DIRECTORY DATA' is in any languge, you must translate it into {human_lang} for the guest.\n\n"
             f"MALL DIRECTORY DATA (Your Only Source):\n{context}\n\n"
             f"STRICT RULES:\n"
+            f"Answer in One small sentace only"
             f"1. TRANSLATION: Always translate the information from the context into {human_lang}.\n"
-            f"2. GROUNDING: Use ONLY the provided data. Do not use outside knowledge.\n"
-            f"3. STYLE: Use one line warm , helpful sentences in {human_lang}."
-            f"4. Do not add **"
+            f"2. GROUNDING: Use ONLY the provided data and the conversation history. Do not use outside knowledge.\n"
+            f"3. STYLE: Strictly use one line warm, helpful sentences in {human_lang}.\n"
+            f"4. Do not add any asterisks or formatting.\n"
         )
-        print(human_lang)
 
-        # 3. Together AI call (ensure you pass the new system_instruction)
+        # 3. Build the full message list including history
+        # Start with the system instruction
+        messages = [{"role": "system", "content": system_instruction}]
+        
+        # Add all previous history messages
+        for msg in history:
+            messages.append({"role": msg["role"], "content": msg["content"]})
+            
+        # Add the current user question
+        messages.append({"role": "user", "content": question})
+
+        # 4. Together AI call (passing the full messages list)
         res = await self.client.chat.completions.create(
             model=self.chat_model,
-            messages=[{"role": "system", "content": system_instruction},
-                    {"role": "user", "content": question}], # Also pass the user question
+            messages=messages, 
             max_tokens=200,
             temperature=0.1,
             stop=["<|eot_id|>", "<|ref_id|>"] 
