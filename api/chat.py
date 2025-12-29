@@ -185,7 +185,7 @@ class LLMEngine:
             "You are Hiteshi, the ultimate Dubai Mall concierge. "
             "Use the provided context and conversation history to answer. "
             "Do not use the global knowledge to answer."
-            "Strictly answer in one or two line warm, helpful, and emotional sentence. "
+            "Strictly answer in one line warm, helpful, and emotional sentence. "
             "If info is missing, say you're checking with the mall team. "
             "Only use the provided context and conversation history to answer. "
             "Maintain the warm, helpful, and emotional tone throughout."
@@ -208,7 +208,7 @@ class LLMEngine:
         res = await self.client.chat.completions.create(
             model=self.chat_model,
             messages=[{"role": "user", "content": rewrite_prompt}],
-            max_tokens=750,
+            max_tokens=150,
             temperature=0.1 
         )
         return res.choices[0].message.content.strip()
@@ -234,10 +234,10 @@ class LLMEngine:
             f"Even though the 'MALL DIRECTORY DATA' is in any language, you must translate it into {human_lang} for the guest.\n\n"
             f"MALL DIRECTORY DATA (Your Only Source):\n{context}\n\n"
             f"STRICT RULES:\n"
-            f"Answer in One or two small sentace only"
+            f"Answer in One small sentace only"
             f"1. TRANSLATION: Always translate the information from the context into {human_lang}.\n"
             f"2. GROUNDING: Use ONLY the provided data and the conversation history. Do not use outside knowledge.\n"
-            f"3. STYLE: Strictly use one or two line warm, helpful sentences in {human_lang}.\n"
+            f"3. STYLE: Strictly use one line warm, helpful sentences in {human_lang}.\n"
             f"4. Do not add any asterisks or formatting.\n"
         )
         print(context)
@@ -257,7 +257,7 @@ class LLMEngine:
         res = await self.client.chat.completions.create(
             model=self.chat_model,
             messages=messages, 
-            max_tokens=950,
+            max_tokens=250,
             temperature=0.1,
             stop=["<|eot_id|>", "<|ref_id|>"] 
         )
