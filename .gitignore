@@ -44,3 +44,6 @@ chroma_db/**
 api/__pycache__/chat.cpython-310.pyc
 api/__pycache__/voice.cpython-310.pyc
 api/__pycache__/**
+
+uploads/
+uploads/*

@@ -22,7 +22,7 @@ class TTSRequest(BaseModel):
 async def _synthesize_edge_mp3_bytes(*, text: str, voice: str) -> bytes:
     try:
         import edge_tts
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:  
         raise RuntimeError("edge-tts is not installed. Install package 'edge-tts'.") from exc
 
     tmp_path: str | None = None
