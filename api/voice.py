@@ -379,7 +379,7 @@ async def voice_chat(request: ChatRequest):
         if target_lang.startswith("ar"):
             audio_bytes = await _synthesize_edge_mp3_bytes(
                 text=bot_text,
-                voice="ar-IQ-BasselNeural",
+                voice="ar-YE-MaryamNeural",
             )
             audio_mime = "audio/mpeg"
 
