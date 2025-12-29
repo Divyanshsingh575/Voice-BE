@@ -89,7 +89,7 @@ async def tts(payload: TTSRequest) -> Response:
 
     if language.lower().startswith("ar"):
         try:
-            mp3_bytes = await _synthesize_edge_mp3_bytes(text=text, voice="ar-IQ-BasselNeural")
+            mp3_bytes = await _synthesize_edge_mp3_bytes(text=text, voice="ar-YE-MaryamNeural")
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:
