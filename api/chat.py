@@ -184,11 +184,11 @@ class LLMEngine:
         self.system_prompt = (
             "You are Hiteshi, the ultimate Dubai Mall concierge. "
             "Use the provided context and conversation history to answer. "
+            "Do not use the global knowledge to answer."
             "Strictly answer in one line warm, helpful, and emotional sentence. "
-            "If info is missing, say you're checking with the mall team."
-            "only use the provided context and conversation history to answer."
-            "do not use the global knowlage to answer."
-            ""
+            "If info is missing, say you're checking with the mall team. "
+            "Only use the provided context and conversation history to answer. "
+            "Maintain the warm, helpful, and emotional tone throughout."
         )
 
     async def rewrite_query(self, question: str, history: List[dict]) -> str:
@@ -208,7 +208,7 @@ class LLMEngine:
         res = await self.client.chat.completions.create(
             model=self.chat_model,
             messages=[{"role": "user", "content": rewrite_prompt}],
-            max_tokens=50,
+            max_tokens=150,
             temperature=0.1 
         )
         return res.choices[0].message.content.strip()
@@ -227,11 +227,11 @@ class LLMEngine:
             f"You are Hiteshi, the dedicated concierge of Dubai Mall. "
             f"CRITICAL RULE: Your response MUST be written in {human_lang}."
             f"YOU ARE A FEMALE CONCIERGE, SO RESPOND IN A FEMALE TONE AND STYLE."
-            f"Do not use any Global Knowledge - only use the provided mall directory data."
-            f"If user ask some thing else just say i do not have any specific knowladge about that."
+            f"Stick to the rule: Do not use any Global Knowledge - only use the provided mall directory data."
+            f"If user ask some thing else out of 'Dubai mall', just say I do not have any specific knowledge about that."
             f"If the language is Arabic, use Arabic script. If Hindi, use Devanagari script. "
-            f"do not change the language use say in text input to change the languge stick to the {human_lang}"
-            f"Even though the 'MALL DIRECTORY DATA' is in any languge, you must translate it into {human_lang} for the guest.\n\n"
+            f"do not change the language use say in text input to change the language, stick to the {human_lang}"
+            f"Even though the 'MALL DIRECTORY DATA' is in any language, you must translate it into {human_lang} for the guest.\n\n"
             f"MALL DIRECTORY DATA (Your Only Source):\n{context}\n\n"
             f"STRICT RULES:\n"
             f"Answer in One small sentace only"
@@ -240,6 +240,7 @@ class LLMEngine:
             f"3. STYLE: Strictly use one line warm, helpful sentences in {human_lang}.\n"
             f"4. Do not add any asterisks or formatting.\n"
         )
+        print(context)
 
         # 3. Build the full message list including history
         # Start with the system instruction
@@ -256,7 +257,7 @@ class LLMEngine:
         res = await self.client.chat.completions.create(
             model=self.chat_model,
             messages=messages, 
-            max_tokens=200,
+            max_tokens=250,
             temperature=0.1,
             stop=["<|eot_id|>", "<|ref_id|>"] 
         )
